@@ -414,3 +414,140 @@ func TestStreamLGBodyProxy(t *testing.T) {
 		}
 	})
 }
+
+func TestStreamJoinRun(t *testing.T) {
+	ssePayload := "id: 1797533222098-0\nevent: metadata\ndata: {\"run_id\":\"run-1\",\"attempt\":1}\n\n" +
+		"id: 1797533222099-0\nevent: custom\ndata: {\"status\":\"Thinking\"}\n\n"
+
+	t.Run("joins the run and relays its stream, replaying from the start by default", func(t *testing.T) {
+		var method, path, rawQuery, apiKey, accept, lastEventID string
+		var bodyLen int64
+		setupLGBodyTest(t, func(w http.ResponseWriter, r *http.Request) {
+			method, path, rawQuery = r.Method, r.URL.Path, r.URL.RawQuery
+			apiKey, accept, lastEventID = r.Header.Get("X-Api-Key"), r.Header.Get("Accept"), r.Header.Get("Last-Event-ID")
+			bodyLen = r.ContentLength
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(ssePayload))
+		})
+
+		result, err := runStreamLGBody(t, HandoffData{ThreadID: "thread-1", RunID: "run-1"})
+		if err != nil {
+			t.Fatalf("Stream() error: %v", err)
+		}
+		if method != http.MethodGet {
+			t.Errorf("method = %q, want GET", method)
+		}
+		if path != "/threads/thread-1/runs/run-1/stream" {
+			t.Errorf("path = %q", path)
+		}
+		if rawQuery != "cancel_on_disconnect=false" {
+			t.Errorf("query = %q, want cancel_on_disconnect=false", rawQuery)
+		}
+		if apiKey != "test-key" {
+			t.Errorf("X-Api-Key = %q", apiKey)
+		}
+		if accept != "text/event-stream" {
+			t.Errorf("Accept = %q", accept)
+		}
+		if lastEventID != "-1" {
+			t.Errorf("Last-Event-ID = %q, want -1 (replay from the first event)", lastEventID)
+		}
+		if bodyLen > 0 {
+			t.Errorf("join sent a body of %d bytes", bodyLen)
+		}
+		if result != ssePayload {
+			t.Errorf("SSE not proxied verbatim:\ngot:  %q\nwant: %q", result, ssePayload)
+		}
+	})
+
+	t.Run("resumes after the given event id", func(t *testing.T) {
+		var lastEventID string
+		setupLGBodyTest(t, func(w http.ResponseWriter, r *http.Request) {
+			lastEventID = r.Header.Get("Last-Event-ID")
+			w.WriteHeader(http.StatusOK)
+		})
+
+		if _, err := runStreamLGBody(t, HandoffData{ThreadID: "t", RunID: "r", LastEventID: "1797533222098-0"}); err != nil {
+			t.Fatalf("Stream() error: %v", err)
+		}
+		if lastEventID != "1797533222098-0" {
+			t.Errorf("Last-Event-ID = %q", lastEventID)
+		}
+	})
+
+	t.Run("path-escapes the ids", func(t *testing.T) {
+		var rawPath string
+		setupLGBodyTest(t, func(w http.ResponseWriter, r *http.Request) {
+			rawPath = r.URL.EscapedPath()
+			w.WriteHeader(http.StatusOK)
+		})
+
+		if _, err := runStreamLGBody(t, HandoffData{ThreadID: "t/../x", RunID: "r/../../y"}); err != nil {
+			t.Fatalf("Stream() error: %v", err)
+		}
+		want := "/threads/t%2F..%2Fx/runs/r%2F..%2F..%2Fy/stream"
+		if rawPath != want {
+			t.Errorf("escaped path = %q, want %q", rawPath, want)
+		}
+	})
+
+	t.Run("rejects a last_event_id that is not a stream id without calling LangGraph", func(t *testing.T) {
+		called := false
+		setupLGBodyTest(t, func(w http.ResponseWriter, r *http.Request) { called = true })
+
+		for _, bad := range []string{"1\r\nX-Evil: 1", "a b", strings.Repeat("1", 65), "id;drop"} {
+			if _, err := runStreamLGBody(t, HandoffData{ThreadID: "t", RunID: "r", LastEventID: bad}); err == nil {
+				t.Errorf("last_event_id %q was accepted", bad)
+			}
+		}
+		if called {
+			t.Error("LangGraph was called for an invalid last_event_id")
+		}
+	})
+
+	t.Run("requires a thread id", func(t *testing.T) {
+		called := false
+		setupLGBodyTest(t, func(w http.ResponseWriter, r *http.Request) { called = true })
+
+		if _, err := runStreamLGBody(t, HandoffData{RunID: "r"}); err == nil {
+			t.Error("expected an error without thread_id")
+		}
+		if called {
+			t.Error("LangGraph was called without a thread_id")
+		}
+	})
+
+	t.Run("refuses run_id together with lg_body", func(t *testing.T) {
+		called := false
+		setupLGBodyTest(t, func(w http.ResponseWriter, r *http.Request) { called = true })
+
+		_, err := runStreamLGBody(t, HandoffData{ThreadID: "t", RunID: "r", LGBody: json.RawMessage(`{"assistant_id":"a"}`)})
+		if err == nil {
+			t.Error("expected an error when both run_id and lg_body are set")
+		}
+		if called {
+			t.Error("LangGraph was called when run_id and lg_body were both set")
+		}
+	})
+
+	t.Run("a missing run is an error and the thread is not created", func(t *testing.T) {
+		var requests []string
+		setupLGBodyTest(t, func(w http.ResponseWriter, r *http.Request) {
+			requests = append(requests, r.Method+" "+r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`{"detail":"Run not found"}`))
+		})
+
+		result, err := runStreamLGBody(t, HandoffData{ThreadID: "t", RunID: "gone"})
+		if err == nil || !strings.Contains(err.Error(), "404") {
+			t.Errorf("error = %v, want one that mentions 404", err)
+		}
+		if result != "" {
+			t.Errorf("nothing should reach the client, got %q", result)
+		}
+		if len(requests) != 1 {
+			t.Errorf("requests = %v, want exactly one join (no thread creation or retry)", requests)
+		}
+	})
+}

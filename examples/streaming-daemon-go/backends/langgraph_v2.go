@@ -5,8 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -225,4 +229,65 @@ func prependAttachmentsToContentArray(existingArray []byte, resolved map[string]
 
 func isImageMime(mimeType string) bool {
 	return strings.HasPrefix(strings.ToLower(mimeType), "image/")
+}
+
+// replayFromStart is the Last-Event-ID LangGraph treats as "from the first stored event".
+const replayFromStart = "-1"
+
+// validLastEventID limits Last-Event-ID to what LangGraph stream ids look like
+// (e.g. "1797533222098-0"), so a handoff cannot put arbitrary text in a header.
+var validLastEventID = regexp.MustCompile(`^[0-9A-Za-z:_.-]{1,64}$`)
+
+// langgraphJoinURL returns the join-stream endpoint for a run. The ids are path-escaped so
+// they cannot change the path. cancel_on_disconnect=false is explicit: a client that leaves
+// a rejoined stream must not cancel the run (LangGraph's default is not relied on).
+func langgraphJoinURL(p *langgraphProfile, threadID, runID string) string {
+	return fmt.Sprintf("%s/threads/%s/runs/%s/stream?cancel_on_disconnect=false",
+		p.apiBase, url.PathEscape(threadID), url.PathEscape(runID))
+}
+
+// streamJoinRun relays the stream of a run that is already in progress (or just finished and
+// still stored) to the client. It sends no body and creates nothing: unlike a run request it
+// does not create the thread on a 404, because a missing thread or run means there is nothing
+// to join and the caller should fall back to loading the saved thread.
+//
+// The response is proxied verbatim, so the client sees the same events a client that started
+// the run saw, starting with the metadata event when replaying from the first event.
+func streamJoinRun(ctx context.Context, conn net.Conn, handoff HandoffData, p *langgraphProfile) (int64, error) {
+	backendStart := time.Now()
+
+	if handoff.ThreadID == "" {
+		return 0, fmt.Errorf("handoff data has run_id but no thread_id: a run can only be joined through its thread")
+	}
+	lastEventID := handoff.LastEventID
+	if lastEventID == "" {
+		lastEventID = replayFromStart
+	}
+	if !validLastEventID.MatchString(lastEventID) {
+		return 0, fmt.Errorf("invalid last_event_id: expected a LangGraph stream id such as 1797533222098-0, or empty to replay from the start")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, langgraphJoinURL(p, handoff.ThreadID, handoff.RunID), nil)
+	if err != nil {
+		return 0, fmt.Errorf("build LangGraph join request: %w", err)
+	}
+	req.Header.Set("X-Api-Key", p.apiKey)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Last-Event-ID", lastEventID)
+
+	RecordBackendRequest("langgraph")
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		RecordBackendError("langgraph")
+		return 0, fmt.Errorf("LangGraph join request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		RecordBackendError("langgraph")
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return 0, fmt.Errorf("LangGraph join returned %d (the run may not exist or its stored stream may have expired): %s", resp.StatusCode, string(bodyBytes))
+	}
+
+	return proxySSE(ctx, conn, resp.Body, "langgraph", backendStart)
 }
