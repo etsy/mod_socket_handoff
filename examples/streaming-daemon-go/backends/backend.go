@@ -94,6 +94,14 @@ type HandoffData struct {
 	LangGraphKey string `json:"langgraph_api_key,omitempty"` // Per-request API key override
 	LG           string `json:"lg,omitempty"`                // Compact: "profile|url|key" (pipe-delimited)
 
+	// Rejoin an in-progress run instead of creating one. When RunID is set (with ThreadID, and no
+	// LGBody) the LangGraph backend calls the join endpoint
+	// GET /threads/{thread_id}/runs/{run_id}/stream and relays that run's stored events.
+	// LastEventID is the SSE id to resume after; empty replays the run from its first event,
+	// which includes the leading metadata event that carries the run id.
+	RunID       string `json:"run_id,omitempty"`
+	LastEventID string `json:"last_event_id,omitempty"`
+
 	// Per-request backend selection (overrides the daemon's default provider)
 	Backend string `json:"backend,omitempty"`
 

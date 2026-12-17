@@ -362,6 +362,15 @@ func (l *LangGraph) Stream(ctx context.Context, conn net.Conn, handoff HandoffDa
 		return 0, err
 	}
 
+	// Rejoin a run that is already going: relay its stream rather than starting one.
+	if handoff.RunID != "" {
+		if len(handoff.LGBody) > 0 {
+			return 0, fmt.Errorf("handoff data has both run_id (join a run) and lg_body (start a run): send only one")
+		}
+		slog.Debug("langgraph backend join", "thread_id", handoff.ThreadID, "run_id", handoff.RunID)
+		return streamJoinRun(ctx, conn, handoff, p)
+	}
+
 	// Client pre-built the run envelope: inject attachments and forward.
 	if len(handoff.LGBody) > 0 {
 		slog.Debug("langgraph backend v2 (lg_body)", "thread_id", handoff.ThreadID)
